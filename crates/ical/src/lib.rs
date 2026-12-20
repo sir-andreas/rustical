@@ -11,7 +11,7 @@ mod share_window;
 pub use share_window::{ShareWindow, ShareWindowError};
 
 mod share_export;
-pub use share_export::{ShareExportError, prepare_share_object};
+pub use share_export::{ShareExportError, ShareMode, prepare_share_object};
 
 mod address_object;
 pub use address_object::AddressObject;

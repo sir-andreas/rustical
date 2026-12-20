@@ -91,7 +91,17 @@ For group collections set the user to `<user>$<group>` as described in the `Prin
 ## Calendar subscriptions (including Outlook for Windows)
 
 Open the calendar in the RustiCal frontend and create a calendar share. Give the
-share a name and choose full details or busy times only. Copy the HTTPS URL
+share a name and choose what to include:
+
+- **Full details** includes private and confidential entries, descriptions,
+  attendees, alarms, tasks and journals. Use only with trusted subscribers.
+- **Title, time and location** includes events only. Private and confidential
+  events show as `Private` without a location. A private series also protects
+  its exceptions. Descriptions, organizers, attendees and alarms are removed.
+- **Busy times only** replaces event titles with `Busy`, removes locations
+  and other details, and omits transparent events.
+
+Copy the HTTPS URL
 immediately using the Copy button or by selecting the link: it is shown once
 and cannot be recovered later. Add it in Outlook
 as an internet calendar subscription. Each calendar, including a birthday
@@ -113,10 +123,18 @@ occurrence overlaps, so it can also reveal occurrences outside the window.
 Undated tasks and journals are included even with a limit. Busy-only shares
 contain no task or journal details.
 
-Each request reads the current calendar; Outlook determines its own refresh
-interval and may show older data between refreshes. Unsupported or overly
-complex recurrence and timezone cases fail the request rather than returning
-an incomplete or potentially disclosing export. For example, `THISANDFUTURE`
+Each request reads the current calendar. An optional positive refresh interval
+in minutes adds `REFRESH-INTERVAL` and `X-PUBLISHED-TTL` hints. Leave it blank
+to omit both. Outlook desktop may honor them; Exchange Online and other
+clients may ignore them and show older data between refreshes.
+
+Recognized Outlook timezones such as `W. Europe Standard Time` are exported
+as IANA zones in both limited-detail modes. Unsupported objects are skipped
+as a whole, including any recurrence exceptions. The server logs counts by
+error type. **A missing event can make a busy period appear free.** If errors
+leave no exportable objects, the request fails instead of publishing an empty
+calendar. A calendar with no matching events and no errors still returns an
+empty feed. For example, `THISANDFUTURE`
 recurrence overrides and period-valued `RDATE` are not currently supported
 when filtering. Filtering also rejects timed events with durations of at least
 one day in a non-UTC timezone, since nominal and exact day durations cannot

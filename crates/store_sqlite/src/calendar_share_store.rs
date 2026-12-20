@@ -1,4 +1,5 @@
 use async_trait::async_trait;
+use rustical_ical::ShareMode;
 use rustical_store::{CalendarShare, CalendarShareStore, Error};
 use sqlx::{FromRow, SqlitePool};
 
@@ -20,7 +21,9 @@ struct ShareRow {
     principal: String,
     calendar_id: String,
     name: String,
-    free_busy: bool,
+    #[sqlx(try_from = "String")]
+    mode: ShareMode,
+    refresh_minutes: Option<u32>,
     past_days: Option<i64>,
     future_days: Option<i64>,
 }
@@ -32,7 +35,8 @@ impl From<ShareRow> for CalendarShare {
             principal: row.principal,
             calendar_id: row.calendar_id,
             name: row.name,
-            free_busy: row.free_busy,
+            mode: row.mode,
+            refresh_minutes: row.refresh_minutes,
             past_days: row.past_days,
             future_days: row.future_days,
         }
@@ -44,8 +48,8 @@ impl CalendarShareStore for SqliteCalendarShareStore {
     async fn create_share(&self, share: &CalendarShare, token_hash: &[u8]) -> Result<(), Error> {
         let result = sqlx::query(
             r"INSERT INTO calendar_shares
-                (id, principal, calendar_id, name, token_hash, free_busy, past_days, future_days)
-              SELECT ?, ?, ?, ?, ?, ?, ?, ?
+                (id, principal, calendar_id, name, token_hash, mode, refresh_minutes, past_days, future_days)
+              SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?
               WHERE EXISTS (
                   SELECT 1 FROM calendars
                   WHERE principal = ? AND id = ? AND deleted_at IS NULL
@@ -62,7 +66,8 @@ impl CalendarShareStore for SqliteCalendarShareStore {
         .bind(&share.calendar_id)
         .bind(&share.name)
         .bind(token_hash)
-        .bind(share.free_busy)
+        .bind(share.mode.to_string())
+        .bind(share.refresh_minutes)
         .bind(share.past_days)
         .bind(share.future_days)
         .bind(&share.principal)
@@ -81,7 +86,7 @@ impl CalendarShareStore for SqliteCalendarShareStore {
 
     async fn get_share(&self, token_hash: &[u8]) -> Result<CalendarShare, Error> {
         let row = sqlx::query_as::<_, ShareRow>(
-            "SELECT id, principal, calendar_id, name, free_busy, past_days, future_days FROM calendar_shares WHERE token_hash = ?",
+            "SELECT id, principal, calendar_id, name, mode, refresh_minutes, past_days, future_days FROM calendar_shares WHERE token_hash = ?",
         )
         .bind(token_hash)
         .fetch_one(&self.db)
@@ -96,7 +101,7 @@ impl CalendarShareStore for SqliteCalendarShareStore {
         calendar_id: &str,
     ) -> Result<Vec<CalendarShare>, Error> {
         let rows = sqlx::query_as::<_, ShareRow>(
-            "SELECT id, principal, calendar_id, name, free_busy, past_days, future_days FROM calendar_shares WHERE principal = ? AND calendar_id = ? ORDER BY name, id",
+            "SELECT id, principal, calendar_id, name, mode, refresh_minutes, past_days, future_days FROM calendar_shares WHERE principal = ? AND calendar_id = ? ORDER BY name, id",
         )
         .bind(principal)
         .bind(calendar_id)
@@ -143,9 +148,57 @@ mod tests {
             principal: "user".into(),
             calendar_id: calendar_id.into(),
             name: "Outlook".into(),
-            free_busy: false,
+            mode: ShareMode::Full,
+            refresh_minutes: None,
             past_days: Some(0),
             future_days: None,
+        }
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn share_mode_migration_preserves_links_without_widening_access(
+        #[from(test_store_context)]
+        #[future]
+        context: TestStoreContext,
+    ) {
+        let context = context.await;
+        let store = SqliteCalendarShareStore::new(context.db.clone());
+        context
+            .cal_store
+            .insert_calendar(Calendar {
+                principal: "user".into(),
+                id: "cal".into(),
+                push_topic: "topic".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let mut links = Vec::new();
+        for mode in [ShareMode::Full, ShareMode::Busy, ShareMode::Reduced] {
+            let mut link = share("cal", &mode.to_string());
+            link.mode = mode;
+            let hash = hash_share_token(&link.id);
+            store.create_share(&link, &hash).await.unwrap();
+            links.push((link, hash));
+        }
+        sqlx::raw_sql(include_str!(
+            "../migrations/20261220190000_share_modes.down.sql"
+        ))
+        .execute(&context.db)
+        .await
+        .unwrap();
+        sqlx::raw_sql(include_str!(
+            "../migrations/20261220190000_share_modes.up.sql"
+        ))
+        .execute(&context.db)
+        .await
+        .unwrap();
+        for (mut link, hash) in links {
+            if link.mode == ShareMode::Reduced {
+                link.mode = ShareMode::Busy;
+            }
+            assert_eq!(store.get_share(&hash).await.unwrap(), link);
         }
     }
 
@@ -169,7 +222,9 @@ mod tests {
             .await
             .unwrap();
         let first = share("cal", "first");
-        let second = share("cal", "second");
+        let mut second = share("cal", "second");
+        second.mode = ShareMode::Reduced;
+        second.refresh_minutes = Some(60);
         let first_hash = hash_share_token("first secret");
         let second_hash = hash_share_token("second secret");
         store.create_share(&first, &first_hash).await.unwrap();

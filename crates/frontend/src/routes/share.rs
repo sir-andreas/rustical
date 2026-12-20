@@ -8,10 +8,16 @@ use axum::{
     response::{IntoResponse, Redirect, Response},
     routing::get,
 };
-use caldata::{IcalCalendar, generator::Emitter, parser::ContentLine};
+use caldata::{
+    IcalCalendar,
+    generator::Emitter,
+    parser::{ContentLine, ContentLineParams},
+};
 use chrono::Utc;
 use http::{Method, StatusCode, header};
-use rustical_ical::{ShareExportError, ShareWindow, ShareWindowError, prepare_share_object};
+use rustical_ical::{
+    ShareExportError, ShareMode, ShareWindow, ShareWindowError, prepare_share_object,
+};
 use rustical_store::{
     CalendarShare, CalendarShareStore, CalendarStore, Error, auth::Principal, hash_share_token,
 };
@@ -51,6 +57,7 @@ pub struct CreateShareForm {
     csrf: String,
     name: String,
     mode: String,
+    refresh_minutes: Option<String>,
     past_days: Option<String>,
     future_days: Option<String>,
 }
@@ -104,10 +111,17 @@ pub async fn create_share<S: CalendarShareStore>(
     ) else {
         return Ok((StatusCode::BAD_REQUEST, "Invalid day limit").into_response());
     };
-    if name.is_empty()
-        || name.chars().count() > 100
-        || !matches!(form.mode.as_str(), "full" | "busy")
-    {
+    let Ok(mode) = ShareMode::try_from(form.mode) else {
+        return Ok((StatusCode::BAD_REQUEST, "Invalid share mode").into_response());
+    };
+    let refresh_minutes = match form.refresh_minutes.as_deref() {
+        None | Some("") => None,
+        Some(value) => match value.parse::<u32>() {
+            Ok(minutes) if minutes > 0 => Some(minutes),
+            _ => return Ok((StatusCode::BAD_REQUEST, "Invalid refresh interval").into_response()),
+        },
+    };
+    if name.is_empty() || name.chars().count() > 100 {
         return Ok((StatusCode::BAD_REQUEST, "Invalid share settings").into_response());
     }
     let token = generate_app_token();
@@ -116,7 +130,8 @@ pub async fn create_share<S: CalendarShareStore>(
         principal: owner.clone(),
         calendar_id: calendar_id.clone(),
         name: name.to_owned(),
-        free_busy: form.mode == "busy",
+        mode,
+        refresh_minutes,
         past_days,
         future_days,
     };
@@ -204,13 +219,13 @@ async fn get_share<C: CalendarStore, S: CalendarShareStore>(
     let mut recurrence_limit = 0;
     let mut invalid_interval = 0;
     for (_, object) in objects {
-        match prepare_share_object(object, &window, timezone, share.free_busy, &share.id) {
+        match prepare_share_object(object, &window, timezone, share.mode, &share.id) {
             Ok(Some(object)) => exported.push(object),
             Ok(None) => (),
             Err(ShareExportError::Unsupported) => unsupported += 1,
             Err(ShareExportError::RecurrenceLimit) => recurrence_limit += 1,
             Err(ShareExportError::Window(ShareWindowError::InvalidInterval)) => {
-                invalid_interval += 1
+                invalid_interval += 1;
             }
             Err(error) => return Err(Error::Other(error.into())),
         }
@@ -228,30 +243,7 @@ async fn get_share<C: CalendarStore, S: CalendarShareStore>(
             ));
         }
     }
-    let mut props = Vec::new();
-    if !share.free_busy {
-        if let Some(name) = calendar.meta.displayname {
-            props.push(ContentLine {
-                name: "X-WR-CALNAME".into(),
-                value: name,
-                params: Default::default(),
-            });
-        }
-        if let Some(description) = calendar.meta.description {
-            props.push(ContentLine {
-                name: "X-WR-CALDESC".into(),
-                value: description,
-                params: Default::default(),
-            });
-        }
-        if let Some(timezone_id) = calendar.timezone_id {
-            props.push(ContentLine {
-                name: "X-WR-TIMEZONE".into(),
-                value: timezone_id,
-                params: Default::default(),
-            });
-        }
-    }
+    let props = share_properties(&share, calendar);
     let body =
         IcalCalendar::from_objects("RustiCal Share".into(), exported, props).generate_string();
     Ok((
@@ -269,6 +261,50 @@ async fn get_share<C: CalendarStore, S: CalendarShareStore>(
         },
     )
         .into_response())
+}
+
+fn share_properties(share: &CalendarShare, calendar: rustical_store::Calendar) -> Vec<ContentLine> {
+    let mut props = Vec::new();
+    if let Some(minutes) = share.refresh_minutes {
+        let mut interval = ContentLine {
+            name: "REFRESH-INTERVAL".into(),
+            value: format!("PT{minutes}M"),
+            params: ContentLineParams::default(),
+        };
+        interval
+            .params
+            .replace_param("VALUE".into(), "DURATION".into());
+        props.push(ContentLine {
+            name: "X-PUBLISHED-TTL".into(),
+            value: interval.value.clone(),
+            params: ContentLineParams::default(),
+        });
+        props.push(interval);
+    }
+    if share.mode == ShareMode::Full {
+        if let Some(name) = calendar.meta.displayname {
+            props.push(ContentLine {
+                name: "X-WR-CALNAME".into(),
+                value: name,
+                params: ContentLineParams::default(),
+            });
+        }
+        if let Some(description) = calendar.meta.description {
+            props.push(ContentLine {
+                name: "X-WR-CALDESC".into(),
+                value: description,
+                params: ContentLineParams::default(),
+            });
+        }
+        if let Some(timezone_id) = calendar.timezone_id {
+            props.push(ContentLine {
+                name: "X-WR-TIMEZONE".into(),
+                value: timezone_id,
+                params: ContentLineParams::default(),
+            });
+        }
+    }
+    props
 }
 
 #[cfg(test)]
@@ -435,7 +471,22 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
-        let form = format!("csrf={csrf}&name=Outlook&mode=busy&past_days=&future_days=");
+        for invalid in ["0", "-1", "1.5", "4294967296"] {
+            let response = app
+                .clone()
+                .oneshot(request(
+                    "POST",
+                    "/frontend/user/user/calendar/cal/share",
+                    &format!("csrf={csrf}&name=test&mode=reduced&refresh_minutes={invalid}"),
+                    Some(&cookie),
+                    Some(auth),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        }
+        let form =
+            format!("csrf={csrf}&name=Outlook&mode=busy&past_days=&future_days=&refresh_minutes=");
         let created = app
             .clone()
             .oneshot(request(
@@ -486,7 +537,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(initial.status(), StatusCode::OK);
-        assert!(text(initial).await.contains("BEGIN:VCALENDAR"));
+        let initial = text(initial).await;
+        assert!(initial.contains("BEGIN:VCALENDAR"));
+        assert!(!initial.contains("REFRESH-INTERVAL"));
+        assert!(!initial.contains("X-PUBLISHED-TTL"));
         let unknown = CalendarObject::from_ics("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:test\r\nBEGIN:VTIMEZONE\r\nTZID:Unknown/Zone\r\nBEGIN:STANDARD\r\nDTSTART:19701025T030000\r\nTZOFFSETFROM:+0200\r\nTZOFFSETTO:+0100\r\nEND:STANDARD\r\nEND:VTIMEZONE\r\nBEGIN:VEVENT\r\nUID:unknown\r\nDTSTAMP:20260101T000000Z\r\nDTSTART;TZID=Unknown/Zone:20260101T100000\r\nSUMMARY:Unknown time\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n".into()).unwrap();
         context
             .cal_store
@@ -520,6 +574,37 @@ mod tests {
             .await
             .unwrap();
         assert!(text(full).await.contains("private text"));
+        let reduced = app
+            .clone()
+            .oneshot(request(
+                "POST",
+                "/frontend/user/user/calendar/cal/share",
+                &format!("csrf={csrf}&name=Limited&mode=reduced&refresh_minutes=45"),
+                Some(&cookie),
+                Some(auth),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(reduced.status(), StatusCode::OK);
+        let reduced_page = text(reduced).await;
+        let reduced_path = reduced_page
+            .split("<code id=\"share-url\" class=\"share-url\">")
+            .nth(1)
+            .unwrap()
+            .split("</code>")
+            .next()
+            .unwrap();
+        let feed = app
+            .clone()
+            .oneshot(request("GET", reduced_path, "", None, None))
+            .await
+            .unwrap();
+        assert_eq!(feed.status(), StatusCode::OK);
+        let feed = text(feed).await;
+        assert!(feed.contains("SUMMARY:private text"));
+        assert!(feed.contains("REFRESH-INTERVAL;VALUE=DURATION:PT45M\r\n"));
+        assert!(feed.contains("X-PUBLISHED-TTL:PT45M\r\n"));
+        assert!(!feed.contains("X-WR-CALDESC"));
         let head = app
             .clone()
             .oneshot(request("HEAD", &path, "", None, None))
@@ -540,6 +625,7 @@ mod tests {
             .unwrap();
         let listed = text(listed).await;
         assert!(listed.contains("Outlook"));
+        assert!(listed.contains("Refresh hint: 45 min"));
         assert!(listed.contains("Existing shares"));
         assert!(!listed.contains("No shares created yet."));
         assert!(!listed.contains(&path));
@@ -601,7 +687,8 @@ mod tests {
                     principal: "user".into(),
                     calendar_id: "cal".into(),
                     name: "Window".into(),
-                    free_busy: false,
+                    mode: ShareMode::Full,
+                    refresh_minutes: None,
                     past_days: Some(0),
                     future_days: Some(0),
                 },
@@ -649,7 +736,8 @@ mod tests {
                     principal: "user".into(),
                     calendar_id: "_birthdays_contacts".into(),
                     name: "Birthdays".into(),
-                    free_busy: false,
+                    mode: ShareMode::Full,
+                    refresh_minutes: None,
                     past_days: None,
                     future_days: None,
                 },

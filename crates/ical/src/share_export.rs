@@ -13,6 +13,32 @@ use sha2::{Digest, Sha256};
 
 use crate::{CalendarObject, ShareWindow, ShareWindowError};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, derive_more::Display)]
+pub enum ShareMode {
+    #[display("full")]
+    Full,
+    #[display("reduced")]
+    Reduced,
+    #[display("busy")]
+    Busy,
+}
+
+impl TryFrom<String> for ShareMode {
+    type Error = std::io::Error;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        match value.as_str() {
+            "full" => Ok(Self::Full),
+            "reduced" => Ok(Self::Reduced),
+            "busy" => Ok(Self::Busy),
+            _ => Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "Invalid share mode",
+            )),
+        }
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum ShareExportError {
     #[error(transparent)]
@@ -63,7 +89,7 @@ fn event_interval(
                 && let CalDateOrDateTime::DateTime(datetime) = event.dtstart.0
                 && match datetime.timezone() {
                     CalTz::Local => timezone != chrono_tz::UTC,
-                    zone => zone != CalTz::UTC,
+                    CalTz::Olson(zone) => zone != chrono_tz::UTC,
                 }
             {
                 return Err(ShareExportError::Unsupported);
@@ -162,12 +188,21 @@ fn event_matches(
         let (start, end) = event_interval(event, timezone)?;
         return Ok(window.overlaps(start, end)?);
     };
+    recurrence_matches(event, overrides, window, timezone, set.clone())
+}
+
+fn recurrence_matches(
+    event: &IcalEvent,
+    overrides: &[IcalEvent],
+    window: &ShareWindow,
+    timezone: Tz,
+    mut set: RRuleSet,
+) -> Result<bool, ShareExportError> {
     let (first_start, first_end) = event_interval(event, timezone)?;
     let duration = first_end.signed_duration_since(first_start);
     if duration < Duration::zero() {
         return Err(ShareWindowError::InvalidInterval.into());
     }
-    let mut set = set.clone();
     if let Some(start) = window.start {
         let start = start
             .checked_sub_signed(duration)
@@ -271,8 +306,9 @@ fn redact_event(
     event: &mut IcalEvent,
     uid: &str,
     zones: &HashMap<String, Option<Tz>>,
+    replacement: Option<&str>,
 ) -> Result<(), ShareExportError> {
-    event.uid.0 = uid.to_owned();
+    uid.clone_into(&mut event.uid.0);
     event.uid.1 = ContentLineParams::default();
     event.dtstamp.0 = DateTime::UNIX_EPOCH.into();
     event.dtstamp.1 = ContentLineParams::default();
@@ -308,16 +344,27 @@ fn redact_event(
     for prop in &mut event.exdate {
         safe_params(&mut prop.1, zones)?;
     }
-    event.summary = Some(IcalSUMMARYProperty(
-        "Busy".into(),
-        ContentLineParams::default(),
-    ));
+    if let Some(title) = replacement {
+        event.summary = Some(IcalSUMMARYProperty(
+            title.into(),
+            ContentLineParams::default(),
+        ));
+    } else if let Some(title) = &mut event.summary {
+        title.1 = ContentLineParams::default();
+    }
     event.alarms.clear();
     event.other_properties = event
         .other_properties
         .iter()
         .filter_map(|prop| {
             let name = prop.name.to_ascii_uppercase();
+            if name == "LOCATION" && replacement.is_none() {
+                return Some(ContentLine {
+                    name,
+                    value: prop.value.clone(),
+                    params: ContentLineParams::default(),
+                });
+            }
             let value = prop.value.to_ascii_uppercase();
             let allowed = matches!(
                 (name.as_str(), value.as_str()),
@@ -436,11 +483,15 @@ fn journal_as_event(journal: &IcalJournal) -> Result<Option<IcalEvent>, ShareExp
     }))
 }
 
+fn private(event: &IcalEvent) -> bool {
+    status(event, "CLASS", "PRIVATE") || status(event, "CLASS", "CONFIDENTIAL")
+}
+
 pub fn prepare_share_object(
     object: CalendarObject,
     window: &ShareWindow,
     timezone: Tz,
-    free_busy: bool,
+    mode: ShareMode,
     share_id: &str,
 ) -> Result<Option<IcalCalendarObject>, ShareExportError> {
     let mut object: IcalCalendarObject = object.into();
@@ -449,7 +500,7 @@ pub fn prepare_share_object(
             event_matches(main, overrides, window, timezone)?
         }
         CalendarInnerData::Todo(main, overrides) => {
-            if free_busy {
+            if mode != ShareMode::Full {
                 false
             } else if window.start.is_none() && window.end.is_none() {
                 true
@@ -465,7 +516,7 @@ pub fn prepare_share_object(
             }
         }
         CalendarInnerData::Journal(main, overrides) => {
-            if free_busy {
+            if mode != ShareMode::Full {
                 false
             } else if window.start.is_none() && window.end.is_none() {
                 true
@@ -483,29 +534,38 @@ pub fn prepare_share_object(
     if !include {
         return Ok(None);
     }
-    if free_busy {
+    if mode != ShareMode::Full {
         let CalendarInnerData::Event(main, overrides) = &mut object.inner else {
             return Ok(None);
         };
-        let is_transparent = transparent(main)?.unwrap_or(false);
-        for event in overrides.iter() {
-            if !status(event, "STATUS", "CANCELLED")
-                && transparent(event)?.unwrap_or(is_transparent) != is_transparent
-            {
-                return Err(ShareExportError::Unsupported);
+        if mode == ShareMode::Busy {
+            let is_transparent = transparent(main)?.unwrap_or(false);
+            for event in overrides.iter() {
+                if !status(event, "STATUS", "CANCELLED")
+                    && transparent(event)?.unwrap_or(is_transparent) != is_transparent
+                {
+                    return Err(ShareExportError::Unsupported);
+                }
             }
-        }
-        if is_transparent || (status(main, "STATUS", "CANCELLED") && overrides.is_empty()) {
-            return Ok(None);
+            if is_transparent || (status(main, "STATUS", "CANCELLED") && overrides.is_empty()) {
+                return Ok(None);
+            }
         }
         let mut digest = Sha256::new();
         digest.update(share_id.as_bytes());
         digest.update([0]);
         digest.update(main.uid.0.as_bytes());
         let uid = format!("{}@rustical", hex::encode(digest.finalize()));
-        redact_event(main, &uid, &object.timezones)?;
-        for event in overrides {
-            redact_event(event, &uid, &object.timezones)?;
+        let private_series = private(main);
+        for event in std::iter::once(main).chain(overrides) {
+            let replacement = if mode == ShareMode::Busy {
+                Some("Busy")
+            } else if private_series || private(event) {
+                Some("Private")
+            } else {
+                None
+            };
+            redact_event(event, &uid, &object.timezones, replacement)?;
         }
         object.vtimezones.clear();
         object.timezones.clear();
@@ -553,19 +613,37 @@ mod tests {
     fn recurrence_filters_actual_occurrences_and_exceptions() {
         let event = "BEGIN:VEVENT\r\nUID:secret-id\r\nDTSTAMP:20260101T000000Z\r\nDTSTART:20260101T100000Z\r\nDTEND:20260101T110000Z\r\nRRULE:FREQ=WEEKLY;COUNT=4\r\nEXDATE:20260108T100000Z\r\nSUMMARY:private\r\nEND:VEVENT";
         assert!(
-            prepare_share_object(object(event), &day(2), chrono_tz::UTC, false, "share")
-                .unwrap()
-                .is_none()
+            prepare_share_object(
+                object(event),
+                &day(2),
+                chrono_tz::UTC,
+                ShareMode::Full,
+                "share"
+            )
+            .unwrap()
+            .is_none()
         );
         assert!(
-            prepare_share_object(object(event), &day(8), chrono_tz::UTC, false, "share")
-                .unwrap()
-                .is_none()
+            prepare_share_object(
+                object(event),
+                &day(8),
+                chrono_tz::UTC,
+                ShareMode::Full,
+                "share"
+            )
+            .unwrap()
+            .is_none()
         );
         assert!(
-            prepare_share_object(object(event), &day(15), chrono_tz::UTC, false, "share")
-                .unwrap()
-                .is_some()
+            prepare_share_object(
+                object(event),
+                &day(15),
+                chrono_tz::UTC,
+                ShareMode::Full,
+                "share"
+            )
+            .unwrap()
+            .is_some()
         );
     }
 
@@ -577,31 +655,60 @@ mod tests {
                 object(event),
                 &day(1),
                 chrono_tz::Europe::Berlin,
-                false,
+                ShareMode::Full,
                 "share"
             ),
             Err(ShareExportError::Unsupported)
         ));
         let utc = event.replace("DTSTART:20260328T120000", "DTSTART:20260328T120000Z");
         assert!(
-            prepare_share_object(object(&utc), &day(1), chrono_tz::UTC, false, "share").is_ok()
+            prepare_share_object(
+                object(&utc),
+                &day(1),
+                chrono_tz::UTC,
+                ShareMode::Full,
+                "share"
+            )
+            .is_ok()
         );
     }
 
     #[test]
     fn outlook_zone_survives_busy_export_across_dst() {
         let event = "BEGIN:VTIMEZONE\r\nTZID:W. Europe Standard Time\r\nBEGIN:STANDARD\r\nDTSTART:19701025T030000\r\nTZOFFSETFROM:+0200\r\nTZOFFSETTO:+0100\r\nEND:STANDARD\r\nEND:VTIMEZONE\r\nBEGIN:VEVENT\r\nUID:id\r\nDTSTAMP:20260101T000000Z\r\nDTSTART;TZID=W. Europe Standard Time:20260322T100000\r\nDTEND;TZID=W. Europe Standard Time:20260322T110000\r\nRRULE:FREQ=WEEKLY;COUNT=2\r\nEND:VEVENT";
+        let now = Utc.with_ymd_and_hms(2026, 3, 22, 0, 0, 0).unwrap();
+        for (past, future) in [(None, None), (Some(30), Some(365))] {
+            let window = ShareWindow::new(now, chrono_tz::UTC, past, future).unwrap();
+            let moved = event.replace("END:VEVENT", "END:VEVENT\r\nBEGIN:VEVENT\r\nUID:id\r\nDTSTAMP:20260101T000000Z\r\nRECURRENCE-ID;TZID=W. Europe Standard Time:20260329T100000\r\nDTSTART;TZID=W. Europe Standard Time:20260329T120000\r\nEND:VEVENT");
+            let output = prepare_share_object(
+                object(&moved),
+                &window,
+                chrono_tz::UTC,
+                ShareMode::Busy,
+                "share",
+            )
+            .unwrap()
+            .unwrap()
+            .generate_string();
+            assert!(output.contains("RECURRENCE-ID;TZID=Europe/Berlin:20260329T100000"));
+            assert!(output.contains("DTSTART;TZID=Europe/Berlin:20260329T120000"));
+        }
         for (day, hour) in [(22, 9), (29, 8)] {
             let start = Utc.with_ymd_and_hms(2026, 3, day, hour, 0, 0).unwrap();
             let window = ShareWindow {
                 start: Some(start),
                 end: Some(start + Duration::minutes(30)),
             };
-            let result =
-                prepare_share_object(object(event), &window, chrono_tz::UTC, true, "share")
-                    .unwrap()
-                    .unwrap()
-                    .generate_string();
+            let result = prepare_share_object(
+                object(event),
+                &window,
+                chrono_tz::UTC,
+                ShareMode::Busy,
+                "share",
+            )
+            .unwrap()
+            .unwrap()
+            .generate_string();
             assert!(result.contains("DTSTART;TZID=Europe/Berlin:20260322T100000"));
             assert!(result.contains("TZID:Europe/Berlin"));
             assert!(!result.contains("W. Europe Standard Time"));
@@ -609,12 +716,46 @@ mod tests {
     }
 
     #[test]
+    fn reduced_series_limits_details_and_inherits_privacy() {
+        let master = "BEGIN:VEVENT\r\nUID:secret-id\r\nDTSTAMP:20260101T000000Z\r\nDTSTART:20260101T100000Z\r\nRRULE:FREQ=WEEKLY;COUNT=2\r\nSUMMARY;X-INFO=secret:Meeting\r\nLOCATION;X-INFO=secret:Room A\r\nDESCRIPTION:secret\r\nATTENDEE:mailto:secret@example.org\r\nORGANIZER:mailto:secret@example.org\r\nX-INFO:secret\r\nBEGIN:VALARM\r\nACTION:DISPLAY\r\nTRIGGER:-PT15M\r\nDESCRIPTION:secret\r\nEND:VALARM\r\nEND:VEVENT";
+        let exception = "BEGIN:VEVENT\r\nUID:secret-id\r\nDTSTAMP:20260101T000000Z\r\nRECURRENCE-ID:20260108T100000Z\r\nDTSTART:20260108T110000Z\r\nCLASS:CONFIDENTIAL\r\nSUMMARY:secret\r\nLOCATION:secret\r\nEND:VEVENT";
+        let series = format!("{master}\r\n{exception}");
+        let export = |input: &str, mode| {
+            prepare_share_object(object(input), &day(1), chrono_tz::UTC, mode, "share")
+                .unwrap()
+                .unwrap()
+                .generate_string()
+        };
+        let reduced = export(&series, ShareMode::Reduced);
+        assert!(reduced.contains("SUMMARY:Meeting"));
+        assert!(reduced.contains("LOCATION:Room A"));
+        assert!(reduced.contains("SUMMARY:Private"));
+        assert!(reduced.contains("RECURRENCE-ID:20260108T100000Z"));
+        assert!(!reduced.contains("secret"));
+        assert!(!reduced.contains("VALARM"));
+        let private = series
+            .replace("CLASS:CONFIDENTIAL\r\n", "")
+            .replace("RRULE:", "CLASS:PRIVATE\r\nRRULE:");
+        let reduced = export(&private, ShareMode::Reduced);
+        assert_eq!(reduced.matches("SUMMARY:Private").count(), 2);
+        assert!(!reduced.contains("LOCATION"));
+        assert!(!reduced.contains("secret"));
+        assert!(export(&private, ShareMode::Full).contains("DESCRIPTION:secret"));
+    }
+
+    #[test]
     fn busy_output_discards_details_and_transparent_events() {
         let event = "BEGIN:VEVENT\r\nUID:secret-id\r\nDTSTAMP:20260101T000000Z\r\nDTSTART:20260101T100000Z\r\nDTEND:20260101T110000Z\r\nSUMMARY:Secret title\r\nDESCRIPTION:Secret description\r\nLOCATION:Secret location\r\nATTENDEE:mailto:secret@example.com\r\nBEGIN:VALARM\r\nACTION:DISPLAY\r\nTRIGGER:-PT15M\r\nDESCRIPTION:Secret alarm\r\nEND:VALARM\r\nEND:VEVENT";
-        let redacted = prepare_share_object(object(event), &day(1), chrono_tz::UTC, true, "share")
-            .unwrap()
-            .unwrap()
-            .generate_string();
+        let redacted = prepare_share_object(
+            object(event),
+            &day(1),
+            chrono_tz::UTC,
+            ShareMode::Busy,
+            "share",
+        )
+        .unwrap()
+        .unwrap()
+        .generate_string();
         for secret in [
             "secret-id",
             "Secret title",
@@ -631,9 +772,15 @@ mod tests {
             "TRANSP:TRANSPARENT\r\nSUMMARY:Secret title",
         );
         assert!(
-            prepare_share_object(object(&free), &day(1), chrono_tz::UTC, true, "share")
-                .unwrap()
-                .is_none()
+            prepare_share_object(
+                object(&free),
+                &day(1),
+                chrono_tz::UTC,
+                ShareMode::Busy,
+                "share"
+            )
+            .unwrap()
+            .is_none()
         );
     }
 
@@ -643,14 +790,26 @@ mod tests {
         let moved = "BEGIN:VEVENT\r\nUID:id\r\nDTSTAMP:20260101T000000Z\r\nRECURRENCE-ID:20260108T100000Z\r\nDTSTART:20260109T100000Z\r\nDTEND:20260109T110000Z\r\nEND:VEVENT";
         let both = format!("{master}\r\n{moved}");
         assert!(
-            prepare_share_object(object(&both), &day(8), chrono_tz::UTC, false, "share")
-                .unwrap()
-                .is_none()
+            prepare_share_object(
+                object(&both),
+                &day(8),
+                chrono_tz::UTC,
+                ShareMode::Full,
+                "share"
+            )
+            .unwrap()
+            .is_none()
         );
         assert!(
-            prepare_share_object(object(&both), &day(9), chrono_tz::UTC, false, "share")
-                .unwrap()
-                .is_some()
+            prepare_share_object(
+                object(&both),
+                &day(9),
+                chrono_tz::UTC,
+                ShareMode::Full,
+                "share"
+            )
+            .unwrap()
+            .is_some()
         );
         let cancelled = moved
             .replace(
@@ -663,7 +822,7 @@ mod tests {
                 object(&format!("{master}\r\n{cancelled}")),
                 &day(8),
                 chrono_tz::UTC,
-                false,
+                ShareMode::Full,
                 "share"
             )
             .unwrap()
@@ -677,27 +836,51 @@ mod tests {
         let journal = "BEGIN:VJOURNAL\r\nUID:journal\r\nDTSTAMP:20260101T000000Z\r\nDTSTART:20260101T100000Z\r\nRRULE:FREQ=WEEKLY;COUNT=3\r\nEND:VJOURNAL";
         for component in [task, journal] {
             assert!(
-                prepare_share_object(object(component), &day(2), chrono_tz::UTC, false, "share")
-                    .unwrap()
-                    .is_none()
+                prepare_share_object(
+                    object(component),
+                    &day(2),
+                    chrono_tz::UTC,
+                    ShareMode::Full,
+                    "share"
+                )
+                .unwrap()
+                .is_none()
             );
             assert!(
-                prepare_share_object(object(component), &day(8), chrono_tz::UTC, false, "share")
-                    .unwrap()
-                    .is_some()
+                prepare_share_object(
+                    object(component),
+                    &day(8),
+                    chrono_tz::UTC,
+                    ShareMode::Full,
+                    "share"
+                )
+                .unwrap()
+                .is_some()
             );
             assert!(
-                prepare_share_object(object(component), &day(8), chrono_tz::UTC, true, "share")
-                    .unwrap()
-                    .is_none()
+                prepare_share_object(
+                    object(component),
+                    &day(8),
+                    chrono_tz::UTC,
+                    ShareMode::Busy,
+                    "share"
+                )
+                .unwrap()
+                .is_none()
             );
         }
         let undated =
             "BEGIN:VTODO\r\nUID:undated\r\nDTSTAMP:20260101T000000Z\r\nSUMMARY:task\r\nEND:VTODO";
         assert!(
-            prepare_share_object(object(undated), &day(2), chrono_tz::UTC, false, "share")
-                .unwrap()
-                .is_some()
+            prepare_share_object(
+                object(undated),
+                &day(2),
+                chrono_tz::UTC,
+                ShareMode::Full,
+                "share"
+            )
+            .unwrap()
+            .is_some()
         );
     }
 
@@ -705,9 +888,15 @@ mod tests {
     fn excluded_start_and_all_day_duration_across_dst() {
         let excluded = "BEGIN:VEVENT\r\nUID:id\r\nDTSTAMP:20260101T000000Z\r\nDTSTART:20260101T100000Z\r\nEXDATE:20260101T100000Z\r\nEND:VEVENT";
         assert!(
-            prepare_share_object(object(excluded), &day(1), chrono_tz::UTC, false, "share")
-                .unwrap()
-                .is_none()
+            prepare_share_object(
+                object(excluded),
+                &day(1),
+                chrono_tz::UTC,
+                ShareMode::Full,
+                "share"
+            )
+            .unwrap()
+            .is_none()
         );
         let all_day = "BEGIN:VEVENT\r\nUID:id\r\nDTSTAMP:20260101T000000Z\r\nDTSTART;VALUE=DATE:20260329\r\nDURATION:P1D\r\nEND:VEVENT";
         let start = Utc.with_ymd_and_hms(2026, 3, 29, 22, 0, 0).unwrap();
@@ -720,7 +909,7 @@ mod tests {
                 object(all_day),
                 &next_day,
                 chrono_tz::Europe::Berlin,
-                false,
+                ShareMode::Full,
                 "share"
             )
             .unwrap()

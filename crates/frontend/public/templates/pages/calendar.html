@@ -33,9 +33,14 @@
       <div>
         <strong>{{ share.name }}</strong>
         <div class="share-help">
-          {% if share.free_busy %}Busy times only{% else %}Full details{% endif %} ·
+          {% match share.mode %}
+          {% when ShareMode::Full %}Full details
+          {% when ShareMode::Reduced %}Title, time and location
+          {% when ShareMode::Busy %}Busy times only
+          {% endmatch %} ·
           Past: {% match share.past_days %}{% when Some with (days) %}{{ days }} days{% when None %}unlimited{% endmatch %} ·
           Future: {% match share.future_days %}{% when Some with (days) %}{{ days }} days{% when None %}unlimited{% endmatch %}
+          {% if let Some(minutes) = share.refresh_minutes %} · Refresh hint: {{ minutes }} min{% endif %}
         </div>
       </div>
       <form method="POST" action="{{ share_path }}/{{ share.id }}/delete">
@@ -56,13 +61,16 @@
       <label>Contents
         <select name="mode">
           <option value="full">Full details</option>
+          <option value="reduced">Title, time and location</option>
           <option value="busy">Busy times only</option>
         </select>
       </label>
       <label>Days in the past (blank means unlimited) <input type="number" name="past_days" min="0" max="365000"></label>
       <label>Days in the future (blank means unlimited) <input type="number" name="future_days" min="0" max="365000"></label>
+      <label>Refresh hint in minutes (optional) <input type="number" name="refresh_minutes" min="1" max="4294967295"></label>
     </div>
-    <p class="share-help">Recurring series may include occurrences outside the selected window.</p>
+    <p class="share-help"><strong>Full details includes private and confidential content.</strong> Title, time and location shows those events as “Private” without a location.</p>
+    <p class="share-help">Recurring series may include occurrences outside the selected window. Unsupported events may be omitted. Clients may ignore the refresh hint.</p>
     <button type="submit" class="primary">Create share</button>
   </form>
 </section>

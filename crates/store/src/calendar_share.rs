@@ -1,4 +1,5 @@
 use async_trait::async_trait;
+use rustical_ical::ShareMode;
 use sha2::{Digest, Sha256};
 
 use crate::Error;
@@ -9,7 +10,8 @@ pub struct CalendarShare {
     pub principal: String,
     pub calendar_id: String,
     pub name: String,
-    pub free_busy: bool,
+    pub mode: ShareMode,
+    pub refresh_minutes: Option<u32>,
     pub past_days: Option<i64>,
     pub future_days: Option<i64>,
 }

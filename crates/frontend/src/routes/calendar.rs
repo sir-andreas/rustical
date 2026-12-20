@@ -9,6 +9,7 @@ use axum::{
 use axum_extra::TypedHeader;
 use headers::Referer;
 use http::{StatusCode, header};
+use rustical_ical::ShareMode;
 use rustical_store::{Calendar, CalendarShare, CalendarShareStore, CalendarStore, auth::Principal};
 use std::sync::Arc;
 use tower_sessions::Session;
