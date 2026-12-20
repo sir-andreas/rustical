@@ -11,7 +11,7 @@ use axum::{
 use caldata::{IcalCalendar, generator::Emitter, parser::ContentLine};
 use chrono::Utc;
 use http::{Method, StatusCode, header};
-use rustical_ical::{ShareWindow, prepare_share_object};
+use rustical_ical::{ShareExportError, ShareWindow, ShareWindowError, prepare_share_object};
 use rustical_store::{
     CalendarShare, CalendarShareStore, CalendarStore, Error, auth::Principal, hash_share_token,
 };
@@ -187,7 +187,11 @@ async fn get_share<C: CalendarStore, S: CalendarShareStore>(
     let timezone = match &calendar.timezone_id {
         Some(id) => id
             .parse::<chrono_tz::Tz>()
-            .map_err(|_| Error::Other(std::io::Error::other("Invalid calendar timezone").into()))?,
+            .ok()
+            .or_else(|| caldata::types::get_proprietary_tzid(id))
+            .ok_or_else(|| {
+                Error::Other(std::io::Error::other("Invalid calendar timezone").into())
+            })?,
         None => chrono_tz::UTC,
     };
     let window = ShareWindow::new(Utc::now(), timezone, share.past_days, share.future_days)
@@ -196,12 +200,32 @@ async fn get_share<C: CalendarStore, S: CalendarShareStore>(
         .get_objects(&share.principal, &share.calendar_id)
         .await?;
     let mut exported = Vec::new();
+    let mut unsupported = 0;
+    let mut recurrence_limit = 0;
+    let mut invalid_interval = 0;
     for (_, object) in objects {
-        if let Some(object) =
-            prepare_share_object(object, &window, timezone, share.free_busy, &share.id)
-                .map_err(|error| Error::Other(error.into()))?
-        {
-            exported.push(object);
+        match prepare_share_object(object, &window, timezone, share.free_busy, &share.id) {
+            Ok(Some(object)) => exported.push(object),
+            Ok(None) => (),
+            Err(ShareExportError::Unsupported) => unsupported += 1,
+            Err(ShareExportError::RecurrenceLimit) => recurrence_limit += 1,
+            Err(ShareExportError::Window(ShareWindowError::InvalidInterval)) => {
+                invalid_interval += 1
+            }
+            Err(error) => return Err(Error::Other(error.into())),
+        }
+    }
+    if unsupported + recurrence_limit + invalid_interval > 0 {
+        tracing::warn!(
+            unsupported,
+            recurrence_limit,
+            invalid_interval,
+            "Skipped calendar share objects"
+        );
+        if exported.is_empty() {
+            return Err(Error::Other(
+                std::io::Error::other("No calendar objects could be exported").into(),
+            ));
         }
     }
     let mut props = Vec::new();
@@ -463,6 +487,18 @@ mod tests {
             .unwrap();
         assert_eq!(initial.status(), StatusCode::OK);
         assert!(text(initial).await.contains("BEGIN:VCALENDAR"));
+        let unknown = CalendarObject::from_ics("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:test\r\nBEGIN:VTIMEZONE\r\nTZID:Unknown/Zone\r\nBEGIN:STANDARD\r\nDTSTART:19701025T030000\r\nTZOFFSETFROM:+0200\r\nTZOFFSETTO:+0100\r\nEND:STANDARD\r\nEND:VTIMEZONE\r\nBEGIN:VEVENT\r\nUID:unknown\r\nDTSTAMP:20260101T000000Z\r\nDTSTART;TZID=Unknown/Zone:20260101T100000\r\nSUMMARY:Unknown time\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n".into()).unwrap();
+        context
+            .cal_store
+            .put_object("user", "cal", "unknown", unknown, false)
+            .await
+            .unwrap();
+        let failed = app
+            .clone()
+            .oneshot(request("GET", &path, "", None, None))
+            .await
+            .unwrap();
+        assert_eq!(failed.status(), StatusCode::INTERNAL_SERVER_ERROR);
         let event = CalendarObject::from_ics("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:test\r\nBEGIN:VEVENT\r\nUID:id\r\nDTSTAMP:20260101T000000Z\r\nDTSTART:20260101T100000Z\r\nSUMMARY:private text\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n".into()).unwrap();
         context
             .cal_store
@@ -475,7 +511,8 @@ mod tests {
             .await
             .unwrap();
         let updated = text(updated).await;
-        assert!(updated.contains("SUMMARY:Busy"));
+        assert_eq!(updated.matches("SUMMARY:Busy").count(), 1);
+        assert!(!updated.contains("Unknown/Zone"));
         assert!(!updated.contains("private text"));
         let full = app
             .clone()

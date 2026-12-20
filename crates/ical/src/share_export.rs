@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::HashMap;
 
 use caldata::{
     CalendarInnerData, IcalCalendarObject, IcalEvent, IcalJournal, IcalTimeZone, IcalTodo,
@@ -242,15 +242,21 @@ fn event_matches(
     Ok(false)
 }
 
-fn safe_params(params: &mut ContentLineParams) -> Result<(), ShareExportError> {
+fn safe_params(
+    params: &mut ContentLineParams,
+    zones: &HashMap<String, Option<Tz>>,
+) -> Result<(), ShareExportError> {
     let tzid = params.get_tzid().map(str::to_owned);
     let value = params.get_value_type().map(str::to_owned);
     *params = ContentLineParams::default();
     if let Some(tzid) = tzid {
-        if tzid.parse::<Tz>().is_err() || IcalTimeZone::from_tzid(&tzid).is_none() {
-            return Err(ShareExportError::Unsupported);
-        }
-        params.replace_param("TZID".into(), tzid);
+        // Use the same IANA zone caldata resolved when parsing the original VTIMEZONE.
+        let zone = zones
+            .get(&tzid)
+            .copied()
+            .flatten()
+            .ok_or(ShareExportError::Unsupported)?;
+        params.replace_param("TZID".into(), zone.name().to_owned());
     }
     if let Some(value) = value {
         if !matches!(value.as_str(), "DATE" | "DATE-TIME" | "PERIOD") {
@@ -261,14 +267,18 @@ fn safe_params(params: &mut ContentLineParams) -> Result<(), ShareExportError> {
     Ok(())
 }
 
-fn redact_event(event: &mut IcalEvent, uid: &str) -> Result<(), ShareExportError> {
+fn redact_event(
+    event: &mut IcalEvent,
+    uid: &str,
+    zones: &HashMap<String, Option<Tz>>,
+) -> Result<(), ShareExportError> {
     event.uid.0 = uid.to_owned();
     event.uid.1 = ContentLineParams::default();
     event.dtstamp.0 = DateTime::UNIX_EPOCH.into();
     event.dtstamp.1 = ContentLineParams::default();
-    safe_params(&mut event.dtstart.1)?;
+    safe_params(&mut event.dtstart.1, zones)?;
     if let Some(end) = &mut event.dtend {
-        safe_params(&mut end.1)?;
+        safe_params(&mut end.1, zones)?;
     }
     if let Some(duration) = &mut event.duration {
         duration.1 = ContentLineParams::default();
@@ -277,7 +287,7 @@ fn redact_event(event: &mut IcalEvent, uid: &str) -> Result<(), ShareExportError
         if id.2 == RecurIdRange::ThisAndFuture {
             return Err(ShareExportError::Unsupported);
         }
-        safe_params(&mut id.1)?;
+        safe_params(&mut id.1, zones)?;
     }
     for prop in &mut event.rrule {
         prop.1 = ContentLineParams::default();
@@ -293,10 +303,10 @@ fn redact_event(event: &mut IcalEvent, uid: &str) -> Result<(), ShareExportError
         {
             return Err(ShareExportError::Unsupported);
         }
-        safe_params(&mut prop.1)?;
+        safe_params(&mut prop.1, zones)?;
     }
     for prop in &mut event.exdate {
-        safe_params(&mut prop.1)?;
+        safe_params(&mut prop.1, zones)?;
     }
     event.summary = Some(IcalSUMMARYProperty(
         "Busy".into(),
@@ -493,23 +503,27 @@ pub fn prepare_share_object(
         digest.update([0]);
         digest.update(main.uid.0.as_bytes());
         let uid = format!("{}@rustical", hex::encode(digest.finalize()));
-        redact_event(main, &uid)?;
+        redact_event(main, &uid, &object.timezones)?;
         for event in overrides {
-            redact_event(event, &uid)?;
+            redact_event(event, &uid, &object.timezones)?;
         }
-        let mut zones = BTreeMap::new();
-        for tzid in object.vtimezones.keys() {
-            if tzid.parse::<Tz>().is_err() {
-                return Err(ShareExportError::Unsupported);
+        object.vtimezones.clear();
+        object.timezones.clear();
+        for tzid in object.inner.get_tzids() {
+            if object.vtimezones.contains_key(tzid) {
+                continue;
             }
-            zones.insert(
-                tzid.clone(),
+            object.timezones.insert(
+                tzid.to_owned(),
+                Some(tzid.parse().map_err(|_| ShareExportError::Unsupported)?),
+            );
+            object.vtimezones.insert(
+                tzid.to_owned(),
                 IcalTimeZone::from_tzid(tzid)
                     .ok_or(ShareExportError::Unsupported)?
                     .clone(),
             );
         }
-        object.vtimezones = zones;
         object.other_properties.clear();
     }
     Ok(Some(object))
@@ -572,6 +586,26 @@ mod tests {
         assert!(
             prepare_share_object(object(&utc), &day(1), chrono_tz::UTC, false, "share").is_ok()
         );
+    }
+
+    #[test]
+    fn outlook_zone_survives_busy_export_across_dst() {
+        let event = "BEGIN:VTIMEZONE\r\nTZID:W. Europe Standard Time\r\nBEGIN:STANDARD\r\nDTSTART:19701025T030000\r\nTZOFFSETFROM:+0200\r\nTZOFFSETTO:+0100\r\nEND:STANDARD\r\nEND:VTIMEZONE\r\nBEGIN:VEVENT\r\nUID:id\r\nDTSTAMP:20260101T000000Z\r\nDTSTART;TZID=W. Europe Standard Time:20260322T100000\r\nDTEND;TZID=W. Europe Standard Time:20260322T110000\r\nRRULE:FREQ=WEEKLY;COUNT=2\r\nEND:VEVENT";
+        for (day, hour) in [(22, 9), (29, 8)] {
+            let start = Utc.with_ymd_and_hms(2026, 3, day, hour, 0, 0).unwrap();
+            let window = ShareWindow {
+                start: Some(start),
+                end: Some(start + Duration::minutes(30)),
+            };
+            let result =
+                prepare_share_object(object(event), &window, chrono_tz::UTC, true, "share")
+                    .unwrap()
+                    .unwrap()
+                    .generate_string();
+            assert!(result.contains("DTSTART;TZID=Europe/Berlin:20260322T100000"));
+            assert!(result.contains("TZID:Europe/Berlin"));
+            assert!(!result.contains("W. Europe Standard Time"));
+        }
     }
 
     #[test]
