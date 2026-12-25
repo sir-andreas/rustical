@@ -182,9 +182,6 @@ fn event_matches(
         }) {
             return Ok(false);
         }
-        if status(event, "STATUS", "CANCELLED") {
-            return Ok(false);
-        }
         let (start, end) = event_interval(event, timezone)?;
         return Ok(window.overlaps(start, end)?);
     };
@@ -671,6 +668,51 @@ mod tests {
             )
             .is_ok()
         );
+    }
+
+    #[test]
+    fn cancelled_standalone_events_follow_window_except_in_busy_mode() {
+        let cancelled = "BEGIN:VEVENT\r\nUID:cancelled\r\nDTSTAMP:20260101T000000Z\r\nDTSTART:20260101T100000Z\r\nDTEND:20260101T110000Z\r\nSTATUS:CANCELLED\r\nSUMMARY:Cancelled event\r\nEND:VEVENT";
+        let no_window = ShareWindow {
+            start: None,
+            end: None,
+        };
+
+        for mode in [ShareMode::Full, ShareMode::Reduced] {
+            let included =
+                prepare_share_object(object(cancelled), &day(1), chrono_tz::UTC, mode, "share")
+                    .unwrap()
+                    .unwrap()
+                    .generate_string();
+            assert!(included.contains("STATUS:CANCELLED"));
+
+            assert!(
+                prepare_share_object(object(cancelled), &day(2), chrono_tz::UTC, mode, "share")
+                    .unwrap()
+                    .is_none()
+            );
+
+            let unlimited =
+                prepare_share_object(object(cancelled), &no_window, chrono_tz::UTC, mode, "share")
+                    .unwrap()
+                    .unwrap()
+                    .generate_string();
+            assert!(unlimited.contains("STATUS:CANCELLED"));
+        }
+
+        for window in [&day(1), &day(2), &no_window] {
+            assert!(
+                prepare_share_object(
+                    object(cancelled),
+                    window,
+                    chrono_tz::UTC,
+                    ShareMode::Busy,
+                    "share"
+                )
+                .unwrap()
+                .is_none()
+            );
+        }
     }
 
     #[test]

@@ -426,6 +426,7 @@ mod tests {
         assert!(page.contains("Existing shares"));
         assert!(page.contains("No shares created yet."));
         assert!(page.contains("Create a new share"));
+        assert!(page.contains("<option value=\"busy\" selected>Busy times only</option>"));
         assert!(!page.contains("Outlook controls when it refreshes."));
         let csrf = page
             .split("name=\"csrf\" value=\"")
@@ -627,6 +628,8 @@ mod tests {
         assert!(listed.contains("Outlook"));
         assert!(listed.contains("Refresh hint: 45 min"));
         assert!(listed.contains("Existing shares"));
+        assert!(listed.contains("<summary class=\"delete\">Revoke</summary>"));
+        assert!(listed.contains("Confirm revocation"));
         assert!(!listed.contains("No shares created yet."));
         assert!(!listed.contains(&path));
         let id = shares
@@ -637,6 +640,12 @@ mod tests {
             .find(|share| share.name == "Outlook")
             .unwrap()
             .id;
+        let not_revoked = app
+            .clone()
+            .oneshot(request("GET", &path, "", None, None))
+            .await
+            .unwrap();
+        assert_eq!(not_revoked.status(), StatusCode::OK);
         let deleted = app
             .clone()
             .oneshot(request(

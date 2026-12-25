@@ -43,10 +43,14 @@
           {% if let Some(minutes) = share.refresh_minutes %} · Refresh hint: {{ minutes }} min{% endif %}
         </div>
       </div>
-      <form method="POST" action="{{ share_path }}/{{ share.id }}/delete">
-        <input type="hidden" name="csrf" value="{{ csrf_token }}">
-        <button type="submit" class="delete">Revoke</button>
-      </form>
+      <details>
+        <summary class="delete">Revoke</summary>
+        <p class="share-help">This permanently revokes the link. Subscribers can no longer access the calendar with it.</p>
+        <form method="POST" action="{{ share_path }}/{{ share.id }}/delete">
+          <input type="hidden" name="csrf" value="{{ csrf_token }}">
+          <button type="submit" class="delete">Confirm revocation</button>
+        </form>
+      </details>
     </li>
     {% endfor %}
   </ul>
@@ -62,7 +66,7 @@
         <select name="mode">
           <option value="full">Full details</option>
           <option value="reduced">Title, time and location</option>
-          <option value="busy">Busy times only</option>
+          <option value="busy" selected>Busy times only</option>
         </select>
       </label>
       <label>Days in the past (blank means unlimited) <input type="number" name="past_days" min="0" max="365000"></label>

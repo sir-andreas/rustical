@@ -111,7 +111,8 @@ The link is a secret: anyone who knows it can read and forward the calendar.
 Use HTTPS, protect database backups and configure reverse proxies and access
 logs not to record the `/calendar-share/` URL. RustiCal does not log the share
 token in its own request traces. Revoke a share on the calendar page if its
-link is exposed. Deleting a calendar or its underlying addressbook permanently
+link is exposed; the page asks for confirmation because revocation is permanent.
+Deleting a calendar or its underlying addressbook permanently
 revokes its shares, even when it is later restored. Revocation cannot erase
 data already saved by a subscriber.
 
@@ -120,6 +121,8 @@ field empty for no limit. Zero means today. The calendar's timezone determines
 the day boundaries, or UTC if it has no timezone. Overlapping individual
 events are included in full. A recurring series is included in full if any
 occurrence overlaps, so it can also reveal occurrences outside the window.
+Standalone cancelled events follow the same date-window filtering in Full and
+Title, time and location shares; Busy-only shares omit them.
 Undated tasks and journals are included even with a limit. Busy-only shares
 contain no task or journal details.
 
